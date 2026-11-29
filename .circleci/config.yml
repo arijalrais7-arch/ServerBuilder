@@ -1,0 +1,187 @@
+version: 2.1
+
+parameters:
+  zip_url:
+    type: string
+    default: ""
+  build_type:
+    type: string
+    default: "release"
+  run_build:
+    type: boolean
+    default: false
+
+jobs:
+  build-apk:
+    machine:
+      image: android:2024.01.1
+    resource_class: large
+    environment:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    steps:
+      - checkout
+
+      - run:
+          name: Setup Java 17
+          command: |
+            sudo apt-get update -qq
+            sudo apt-get install -y openjdk-17-jdk 2>/dev/null || true
+            java -version
+
+      - run:
+          name: Download & Extract ZIP
+          command: |
+            ZIP_URL="<< pipeline.parameters.zip_url >>"
+            echo "📥 Downloading: $ZIP_URL"
+            curl -L "$ZIP_URL" -o source.zip
+            FSIZE=$(wc -c < source.zip)
+            echo "📦 Size: $FSIZE bytes"
+            if [ "$FSIZE" -lt 1000 ]; then
+              echo "❌ File tidak valid"
+              exit 1
+            fi
+            unzip -o source.zip -d project/
+            echo "✅ Extracted"
+            find project -maxdepth 4 -type f | head -30
+
+      - run:
+          name: Deteksi project type
+          command: |
+            FLUTTER_DIR=$(find project -name "pubspec.yaml" -maxdepth 7 | head -1 | xargs -I{} dirname {} 2>/dev/null)
+            EXPO_DIR=$(find project -name "package.json" -maxdepth 7 -exec grep -l '"expo"' {} \; 2>/dev/null | head -1 | xargs -I{} dirname {} 2>/dev/null)
+            IONIC_DIR=$(find project -name "package.json" -maxdepth 7 -exec grep -l '"@capacitor/core"' {} \; 2>/dev/null | head -1 | xargs -I{} dirname {} 2>/dev/null)
+            RN_DIR=$(find project -name "package.json" -maxdepth 7 -exec grep -l '"react-native"' {} \; 2>/dev/null | head -1 | xargs -I{} dirname {} 2>/dev/null)
+            ANDROID_DIR=$(find project -path "*/app/build.gradle" -maxdepth 8 | head -1 | xargs -I{} dirname {} 2>/dev/null | xargs -I{} dirname {} 2>/dev/null)
+            KMP_DIR=$(find project -name "settings.gradle.kts" -maxdepth 7 | head -1 | xargs -I{} dirname {} 2>/dev/null)
+
+            if [ -n "$FLUTTER_DIR" ]; then
+              echo "export PROJECT_TYPE=flutter" >> $BASH_ENV
+              echo "export PROJECT_DIR=$FLUTTER_DIR" >> $BASH_ENV
+              FVER=$(grep -oP '(?<=sdk:\s{0,5}["\x27]?[">=]{1,3})[\d.]+' "$FLUTTER_DIR/pubspec.yaml" 2>/dev/null | head -1)
+              [ -z "$FVER" ] && FVER="3.24.0"
+              echo "export FLUTTER_VERSION=$FVER" >> $BASH_ENV
+              echo "✅ Flutter $FVER"
+            elif [ -n "$EXPO_DIR" ]; then
+              echo "export PROJECT_TYPE=expo" >> $BASH_ENV
+              echo "export PROJECT_DIR=$EXPO_DIR" >> $BASH_ENV
+              echo "✅ Expo"
+            elif [ -n "$IONIC_DIR" ]; then
+              echo "export PROJECT_TYPE=ionic" >> $BASH_ENV
+              echo "export PROJECT_DIR=$IONIC_DIR" >> $BASH_ENV
+              echo "✅ Ionic"
+            elif [ -n "$RN_DIR" ]; then
+              echo "export PROJECT_TYPE=react-native" >> $BASH_ENV
+              echo "export PROJECT_DIR=$RN_DIR" >> $BASH_ENV
+              echo "✅ React Native"
+            elif [ -n "$KMP_DIR" ]; then
+              echo "export PROJECT_TYPE=android-native" >> $BASH_ENV
+              echo "export PROJECT_DIR=$KMP_DIR" >> $BASH_ENV
+              echo "✅ Kotlin Multiplatform"
+            elif [ -n "$ANDROID_DIR" ]; then
+              echo "export PROJECT_TYPE=android-native" >> $BASH_ENV
+              echo "export PROJECT_DIR=$ANDROID_DIR" >> $BASH_ENV
+              echo "✅ Android Native"
+            else
+              echo "❌ Project type tidak terdeteksi!"
+              exit 1
+            fi
+
+      - run:
+          name: Setup Flutter (jika Flutter)
+          command: |
+            source $BASH_ENV
+            if [ "$PROJECT_TYPE" != "flutter" ]; then echo "Skip"; exit 0; fi
+            FLUTTER_VER="${FLUTTER_VERSION:-3.24.0}"
+            echo "📦 Install Flutter $FLUTTER_VER"
+            wget -q "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VER}-stable.tar.xz" -O flutter.tar.xz
+            tar xf flutter.tar.xz -C $HOME/
+            echo 'export PATH="$HOME/flutter/bin:$PATH"' >> $BASH_ENV
+            source $BASH_ENV
+            flutter --version
+
+      - run:
+          name: Build APK
+          command: |
+            source $BASH_ENV
+            BUILD_TYPE="<< pipeline.parameters.build_type >>"
+            mkdir -p /tmp/apk-output
+
+            case "$PROJECT_TYPE" in
+              flutter)
+                cd "$PROJECT_DIR"
+                export PATH="$HOME/flutter/bin:$PATH"
+                flutter pub get
+                if [ "$BUILD_TYPE" = "release" ]; then
+                  flutter build apk --release --no-tree-shake-icons
+                else
+                  flutter build apk --debug --no-tree-shake-icons
+                fi
+                find . -path "*/flutter-apk/*.apk" -exec cp {} /tmp/apk-output/ \;
+                ;;
+
+              react-native)
+                cd "$PROJECT_DIR"
+                npm install
+                cd android && chmod +x gradlew
+                if [ "$BUILD_TYPE" = "release" ]; then
+                  ./gradlew assembleRelease --no-daemon
+                else
+                  ./gradlew assembleDebug --no-daemon
+                fi
+                find . -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
+                ;;
+
+              expo)
+                cd "$PROJECT_DIR"
+                npm install
+                npx expo install --fix 2>/dev/null || true
+                npx expo prebuild --platform android --clean
+                cd android && chmod +x gradlew
+                if [ "$BUILD_TYPE" = "release" ]; then
+                  ./gradlew assembleRelease --no-daemon
+                else
+                  ./gradlew assembleDebug --no-daemon
+                fi
+                find . -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
+                ;;
+
+              ionic)
+                cd "$PROJECT_DIR"
+                npm install
+                npx ionic build --prod 2>/dev/null || npm run build
+                npx cap sync android
+                cd android && chmod +x gradlew
+                if [ "$BUILD_TYPE" = "release" ]; then
+                  ./gradlew assembleRelease --no-daemon
+                else
+                  ./gradlew assembleDebug --no-daemon
+                fi
+                find . -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
+                ;;
+
+              android-native)
+                cd "$PROJECT_DIR"
+                chmod +x gradlew 2>/dev/null || true
+                yes | sdkmanager --licenses 2>/dev/null || true
+                if [ "$BUILD_TYPE" = "release" ]; then
+                  ./gradlew assembleRelease --no-daemon
+                else
+                  ./gradlew assembleDebug --no-daemon
+                fi
+                find . -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
+                ;;
+            esac
+
+            echo "📦 APK:"
+            ls -lh /tmp/apk-output/
+            [ -z "$(ls /tmp/apk-output/ 2>/dev/null)" ] && { echo "❌ Tidak ada APK!"; exit 1; }
+
+      - store_artifacts:
+          path: /tmp/apk-output
+          destination: apk
+
+workflows:
+  build-workflow:
+    when: << pipeline.parameters.run_build >>
+    jobs:
+      - build-apk
