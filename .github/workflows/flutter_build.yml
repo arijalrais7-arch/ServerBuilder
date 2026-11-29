@@ -1,0 +1,74 @@
+name: Flutter Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: 'Release ID yang berisi source ZIP'
+        required: true
+      build_mode:
+        description: 'Build mode: release atau debug'
+        required: true
+        default: 'release'
+      asset_name:
+        description: 'Nama file ZIP di release'
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+
+      - name: Download ZIP dari Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download ${{ github.event.inputs.release_id }} \
+            --pattern "${{ github.event.inputs.asset_name }}" \
+            --output source.zip
+          unzip -o source.zip -d project/
+          
+          # Cari folder yang ada pubspec.yaml
+          PROJ_DIR=$(find project -name "pubspec.yaml" -maxdepth 4 | head -1 | xargs dirname)
+          echo "PROJECT_DIR=$PROJ_DIR" >> $GITHUB_ENV
+          echo "✅ Project found at: $PROJ_DIR"
+
+      - name: Flutter pub get
+        run: |
+          cd ${{ env.PROJECT_DIR }}
+          flutter pub get
+
+      - name: Build APK
+        run: |
+          cd ${{ env.PROJECT_DIR }}
+          if [ "${{ github.event.inputs.build_mode }}" = "release" ]; then
+            flutter build apk --release --no-tree-shake-icons
+          else
+            flutter build apk --debug --no-tree-shake-icons
+          fi
+
+      - name: Upload APK sebagai Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-apk
+          path: |
+            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 1
