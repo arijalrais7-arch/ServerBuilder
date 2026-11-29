@@ -1,13 +1,13 @@
-name: Flutter Build APK
+name: Universal APK Builder
 
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: 'Release ID yang berisi source ZIP'
+        description: 'Asset download URL atau Release ID'
         required: true
       tag:
-        description: 'Nama file ZIP asset di release'
+        description: 'Nama file ZIP (asset name)'
         required: true
       build_type:
         description: 'Build type: release atau debug'
@@ -17,44 +17,91 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Flutter
+      - name: Download ZIP dari Release (via URL langsung)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ZIP_URL="${{ github.event.inputs.zip_url }}"
+          TAG="${{ github.event.inputs.tag }}"
+
+          echo "📥 Downloading dari: $ZIP_URL"
+
+          # Coba download via asset URL langsung (format baru)
+          if echo "$ZIP_URL" | grep -q "releases/assets/"; then
+            curl -L \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "$ZIP_URL" \
+              -o source.zip
+          else
+            # Fallback: download via release tag
+            gh release download "$ZIP_URL" \
+              --pattern "$TAG" \
+              --output source.zip \
+              --repo ${{ github.repository }}
+          fi
+
+          echo "✅ Download selesai, ukuran: $(du -sh source.zip | cut -f1)"
+          unzip -o source.zip -d project/
+          echo "📂 Isi project/:"
+          ls project/
+
+      - name: Deteksi jenis project
+        id: detect
+        run: |
+          # Cari pubspec.yaml (Flutter)
+          FLUTTER_DIR=$(find project -name "pubspec.yaml" -maxdepth 6 | head -1 | xargs -I{} dirname {})
+          # Cari package.json dengan react-native
+          RN_DIR=$(find project -name "package.json" -maxdepth 6 | xargs grep -l "react-native" 2>/dev/null | head -1 | xargs -I{} dirname {})
+          # Cari build.gradle (Android Native)
+          ANDROID_DIR=$(find project -name "build.gradle" -maxdepth 6 | head -1 | xargs -I{} dirname {})
+
+          if [ -n "$FLUTTER_DIR" ]; then
+            echo "PROJECT_TYPE=flutter" >> $GITHUB_ENV
+            echo "PROJECT_DIR=$FLUTTER_DIR" >> $GITHUB_ENV
+            echo "✅ Detected: Flutter at $FLUTTER_DIR"
+          elif [ -n "$RN_DIR" ]; then
+            echo "PROJECT_TYPE=react-native" >> $GITHUB_ENV
+            echo "PROJECT_DIR=$RN_DIR" >> $GITHUB_ENV
+            echo "✅ Detected: React Native at $RN_DIR"
+          elif [ -n "$ANDROID_DIR" ]; then
+            echo "PROJECT_TYPE=android-native" >> $GITHUB_ENV
+            echo "PROJECT_DIR=$ANDROID_DIR" >> $GITHUB_ENV
+            echo "✅ Detected: Android Native at $ANDROID_DIR"
+          else
+            echo "❌ Tidak bisa mendeteksi jenis project!"
+            find project -maxdepth 4 -type f | head -30
+            exit 1
+          fi
+
+      # ─── FLUTTER BUILD ─────────────────────────────────────────────────────────
+      - name: Setup Flutter (jika Flutter)
+        if: env.PROJECT_TYPE == 'flutter'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.0'
           channel: 'stable'
 
-      - name: Download ZIP dari Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release download ${{ github.event.inputs.zip_url }} \
-            --pattern "${{ github.event.inputs.tag }}" \
-            --output source.zip
-          unzip -o source.zip -d project/
-
-          # Cari folder yang ada pubspec.yaml
-          PROJ_DIR=$(find project -name "pubspec.yaml" -maxdepth 5 | head -1 | xargs dirname)
-          echo "PROJECT_DIR=$PROJ_DIR" >> $GITHUB_ENV
-          echo "✅ Project found at: $PROJ_DIR"
-
       - name: Flutter pub get
+        if: env.PROJECT_TYPE == 'flutter'
         run: |
           cd ${{ env.PROJECT_DIR }}
           flutter pub get
 
-      - name: Build APK
+      - name: Flutter Build APK
+        if: env.PROJECT_TYPE == 'flutter'
         run: |
           cd ${{ env.PROJECT_DIR }}
           if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
@@ -63,12 +110,63 @@ jobs:
             flutter build apk --debug --no-tree-shake-icons
           fi
 
+      # ─── REACT NATIVE BUILD ────────────────────────────────────────────────────
+      - name: Setup Node.js (jika React Native)
+        if: env.PROJECT_TYPE == 'react-native'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install dependencies (React Native)
+        if: env.PROJECT_TYPE == 'react-native'
+        run: |
+          cd ${{ env.PROJECT_DIR }}
+          npm install
+
+      - name: React Native Build APK
+        if: env.PROJECT_TYPE == 'react-native'
+        run: |
+          cd ${{ env.PROJECT_DIR }}/android
+          chmod +x gradlew
+          if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
+
+      # ─── ANDROID NATIVE BUILD ──────────────────────────────────────────────────
+      - name: Android Native Build APK
+        if: env.PROJECT_TYPE == 'android-native'
+        run: |
+          cd ${{ env.PROJECT_DIR }}
+          chmod +x gradlew 2>/dev/null || true
+          if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
+
+      # ─── COLLECT APK ───────────────────────────────────────────────────────────
+      - name: Kumpulkan APK hasil build
+        run: |
+          mkdir -p /tmp/apk-output
+          # Flutter
+          find project -path "*/flutter-apk/*.apk" -exec cp {} /tmp/apk-output/ \;
+          # React Native / Android Native
+          find project -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
+          
+          echo "📦 APK yang dihasilkan:"
+          ls -lh /tmp/apk-output/
+          
+          if [ -z "$(ls /tmp/apk-output/)" ]; then
+            echo "❌ Tidak ada APK yang dihasilkan!"
+            exit 1
+          fi
+
       - name: Upload APK sebagai Artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-apk
-          path: |
-            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
-            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-debug.apk
+          path: /tmp/apk-output/
           if-no-files-found: error
           retention-days: 1
