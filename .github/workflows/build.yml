@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: 'Asset download URL atau Release ID'
+        description: 'Asset ID atau URL asset GitHub release'
         required: true
       tag:
-        description: 'Nama file ZIP (asset name)'
+        description: 'Nama file ZIP (asset name/pattern)'
         required: true
       build_type:
         description: 'Build type: release atau debug'
@@ -17,7 +17,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repo
@@ -29,141 +29,237 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Download ZIP dari Release (via URL langsung)
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK extra components
+        run: |
+          sdkmanager --install \
+            "platforms;android-34" \
+            "platforms;android-33" \
+            "platforms;android-32" \
+            "platforms;android-31" \
+            "platforms;android-30" \
+            "build-tools;34.0.0" \
+            "build-tools;33.0.2" \
+            "build-tools;32.0.0" \
+            "ndk;25.2.9519653" \
+            "ndk;23.1.7779620" \
+            "cmake;3.22.1" \
+            --verbose 2>/dev/null || true
+          echo "✅ Android SDK components installed"
+
+      - name: Download ZIP dari Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ZIP_URL="${{ github.event.inputs.zip_url }}"
+          ZIP_INPUT="${{ github.event.inputs.zip_url }}"
           TAG="${{ github.event.inputs.tag }}"
+          REPO="${{ github.repository }}"
 
-          echo "📥 Downloading dari: $ZIP_URL"
+          echo "📥 Input: $ZIP_INPUT"
+          download_success=false
 
-          # Coba download via asset URL langsung (format baru)
-          if echo "$ZIP_URL" | grep -q "releases/assets/"; then
-            curl -L \
+          # MODE 1: asset ID (pure number)
+          if echo "$ZIP_INPUT" | grep -qE '^[0-9]+$'; then
+            echo "🔑 Mode: Asset ID"
+            HTTP_CODE=$(curl -L -w "%{http_code}" -o source.zip \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/octet-stream" \
-              "$ZIP_URL" \
-              -o source.zip
+              "https://api.github.com/repos/$REPO/releases/assets/$ZIP_INPUT")
+            [ "$HTTP_CODE" = "200" ] && download_success=true
+
+          # MODE 2: URL releases/assets/
+          elif echo "$ZIP_INPUT" | grep -q "releases/assets/"; then
+            ASSET_ID=$(echo "$ZIP_INPUT" | grep -oE '[0-9]+$')
+            echo "🔗 Mode: URL asset, ID=$ASSET_ID"
+            HTTP_CODE=$(curl -L -w "%{http_code}" -o source.zip \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$REPO/releases/assets/$ASSET_ID")
+            [ "$HTTP_CODE" = "200" ] && download_success=true
+
+          # MODE 3: release tag
           else
-            # Fallback: download via release tag
-            gh release download "$ZIP_URL" \
+            echo "🏷️ Mode: Release tag"
+            gh release download "$ZIP_INPUT" \
               --pattern "$TAG" \
               --output source.zip \
-              --repo ${{ github.repository }}
+              --repo "$REPO" && download_success=true
           fi
 
-          echo "✅ Download selesai, ukuran: $(du -sh source.zip | cut -f1)"
-          unzip -o source.zip -d project/
-          echo "📂 Isi project/:"
-          ls project/
+          if [ "$download_success" != "true" ]; then
+            echo "❌ Download gagal"
+            exit 1
+          fi
 
-      - name: Deteksi jenis project
-        id: detect
+          FSIZE=$(wc -c < source.zip)
+          echo "📦 Size: $FSIZE bytes"
+
+          if [ "$FSIZE" -lt 1000 ]; then
+            echo "❌ File tidak valid ($FSIZE bytes)"
+            cat source.zip
+            exit 1
+          fi
+
+          unzip -o source.zip -d project/ || {
+            echo "❌ Gagal unzip"
+            file source.zip
+            exit 1
+          }
+
+          echo "✅ Unzip selesai"
+          find project -maxdepth 4 -type f | head -40
+
+      - name: Deteksi jenis project & SDK version
         run: |
-          # Cari pubspec.yaml (Flutter)
-          FLUTTER_DIR=$(find project -name "pubspec.yaml" -maxdepth 6 | head -1 | xargs -I{} dirname {})
-          # Cari package.json dengan react-native
-          RN_DIR=$(find project -name "package.json" -maxdepth 6 | xargs grep -l "react-native" 2>/dev/null | head -1 | xargs -I{} dirname {})
-          # Cari build.gradle (Android Native)
-          ANDROID_DIR=$(find project -name "build.gradle" -maxdepth 6 | head -1 | xargs -I{} dirname {})
+          # ── Deteksi project type ──────────────────────────────────────────
+          FLUTTER_DIR=$(find project -name "pubspec.yaml" -maxdepth 7 | head -1 | xargs -I{} dirname {} 2>/dev/null)
+          RN_DIR=$(find project -name "package.json" -maxdepth 7 -exec grep -l '"react-native"' {} \; 2>/dev/null | head -1 | xargs -I{} dirname {} 2>/dev/null)
+          IONIC_DIR=$(find project -name "package.json" -maxdepth 7 -exec grep -l '"@capacitor/core"' {} \; 2>/dev/null | head -1 | xargs -I{} dirname {} 2>/dev/null)
+          ANDROID_DIR=$(find project -path "*/app/build.gradle" -maxdepth 7 | head -1 | xargs -I{} dirname {} 2>/dev/null | xargs -I{} dirname {} 2>/dev/null)
+          KMP_DIR=$(find project -name "settings.gradle.kts" -maxdepth 7 | head -1 | xargs -I{} dirname {} 2>/dev/null)
 
           if [ -n "$FLUTTER_DIR" ]; then
             echo "PROJECT_TYPE=flutter" >> $GITHUB_ENV
             echo "PROJECT_DIR=$FLUTTER_DIR" >> $GITHUB_ENV
-            echo "✅ Detected: Flutter at $FLUTTER_DIR"
+            echo "✅ Flutter → $FLUTTER_DIR"
+
+            # Auto detect Flutter SDK version dari pubspec.yaml
+            SDK_VER=$(grep -oP 'flutter:\s*["\x27]?>=?\K[\d.]+' "$FLUTTER_DIR/pubspec.yaml" 2>/dev/null | head -1)
+            [ -z "$SDK_VER" ] && SDK_VER="3.24.0"
+            echo "FLUTTER_VERSION=$SDK_VER" >> $GITHUB_ENV
+            echo "Flutter SDK version: $SDK_VER"
+
+          elif [ -n "$IONIC_DIR" ]; then
+            echo "PROJECT_TYPE=ionic" >> $GITHUB_ENV
+            echo "PROJECT_DIR=$IONIC_DIR" >> $GITHUB_ENV
+            echo "✅ Ionic/Capacitor → $IONIC_DIR"
+            # Auto detect Node version
+            NODE_VER=$(cat "$IONIC_DIR/.nvmrc" 2>/dev/null || cat "$IONIC_DIR/.node-version" 2>/dev/null || node -e "try{const p=require('./$IONIC_DIR/package.json');console.log((p.engines&&p.engines.node||'').replace(/[^0-9.]/g,'').split('.')[0])}catch(e){}" 2>/dev/null)
+            [ -z "$NODE_VER" ] && NODE_VER="18"
+            echo "NODE_VERSION=$NODE_VER" >> $GITHUB_ENV
+
           elif [ -n "$RN_DIR" ]; then
             echo "PROJECT_TYPE=react-native" >> $GITHUB_ENV
             echo "PROJECT_DIR=$RN_DIR" >> $GITHUB_ENV
-            echo "✅ Detected: React Native at $RN_DIR"
+            echo "✅ React Native → $RN_DIR"
+            NODE_VER=$(cat "$RN_DIR/.nvmrc" 2>/dev/null || echo "18")
+            echo "NODE_VERSION=$NODE_VER" >> $GITHUB_ENV
+
           elif [ -n "$ANDROID_DIR" ]; then
             echo "PROJECT_TYPE=android-native" >> $GITHUB_ENV
             echo "PROJECT_DIR=$ANDROID_DIR" >> $GITHUB_ENV
-            echo "✅ Detected: Android Native at $ANDROID_DIR"
+            echo "✅ Android Native → $ANDROID_DIR"
+
+          elif [ -n "$KMP_DIR" ]; then
+            echo "PROJECT_TYPE=android-native" >> $GITHUB_ENV
+            echo "PROJECT_DIR=$KMP_DIR" >> $GITHUB_ENV
+            echo "✅ Kotlin Multiplatform → $KMP_DIR"
+
           else
-            echo "❌ Tidak bisa mendeteksi jenis project!"
-            find project -maxdepth 4 -type f | head -30
+            echo "❌ Project type tidak terdeteksi!"
+            find project -maxdepth 5 -type f \( -name "*.gradle" -o -name "*.yaml" -o -name "*.json" -o -name "*.kts" \) | head -20
             exit 1
           fi
 
-      # ─── FLUTTER BUILD ─────────────────────────────────────────────────────────
-      - name: Setup Flutter (jika Flutter)
+          # ── Auto detect Java version dari build.gradle ────────────────────
+          GRADLE_FILE=$(find project -name "build.gradle" -o -name "build.gradle.kts" | head -1)
+          if [ -n "$GRADLE_FILE" ]; then
+            JAVA_VER=$(grep -oP 'JavaVersion\.VERSION_\K[0-9_]+' "$GRADLE_FILE" 2>/dev/null | head -1 | tr '_' '.')
+            [ -n "$JAVA_VER" ] && echo "JAVA_DETECTED=$JAVA_VER" >> $GITHUB_ENV && echo "Java version detected: $JAVA_VER"
+          fi
+
+      # ── FLUTTER ──────────────────────────────────────────────────────────────
+      - name: Setup Flutter (auto version)
         if: env.PROJECT_TYPE == 'flutter'
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: ${{ env.FLUTTER_VERSION || '3.24.0' }}
           channel: 'stable'
+          cache: true
 
-      - name: Flutter pub get
+      - name: Flutter pub get + build
         if: env.PROJECT_TYPE == 'flutter'
         run: |
-          cd ${{ env.PROJECT_DIR }}
+          cd "${{ env.PROJECT_DIR }}"
+          flutter --version
           flutter pub get
-
-      - name: Flutter Build APK
-        if: env.PROJECT_TYPE == 'flutter'
-        run: |
-          cd ${{ env.PROJECT_DIR }}
           if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
             flutter build apk --release --no-tree-shake-icons
           else
             flutter build apk --debug --no-tree-shake-icons
           fi
 
-      # ─── REACT NATIVE BUILD ────────────────────────────────────────────────────
-      - name: Setup Node.js (jika React Native)
+      # ── REACT NATIVE ─────────────────────────────────────────────────────────
+      - name: Setup Node.js (React Native)
         if: env.PROJECT_TYPE == 'react-native'
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: ${{ env.NODE_VERSION || '18' }}
+          cache: 'npm'
 
-      - name: Install dependencies (React Native)
+      - name: React Native build
         if: env.PROJECT_TYPE == 'react-native'
         run: |
-          cd ${{ env.PROJECT_DIR }}
+          cd "${{ env.PROJECT_DIR }}"
           npm install
-
-      - name: React Native Build APK
-        if: env.PROJECT_TYPE == 'react-native'
-        run: |
-          cd ${{ env.PROJECT_DIR }}/android
-          chmod +x gradlew
+          cd android && chmod +x gradlew
           if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
             ./gradlew assembleRelease --no-daemon
           else
             ./gradlew assembleDebug --no-daemon
           fi
 
-      # ─── ANDROID NATIVE BUILD ──────────────────────────────────────────────────
-      - name: Android Native Build APK
+      # ── IONIC / CAPACITOR ────────────────────────────────────────────────────
+      - name: Setup Node.js (Ionic)
+        if: env.PROJECT_TYPE == 'ionic'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION || '18' }}
+          cache: 'npm'
+
+      - name: Ionic/Capacitor build
+        if: env.PROJECT_TYPE == 'ionic'
+        run: |
+          cd "${{ env.PROJECT_DIR }}"
+          npm install
+          npx ionic build --prod 2>/dev/null || npm run build
+          npx cap sync android
+          cd android && chmod +x gradlew
+          if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
+
+      # ── ANDROID NATIVE / KMP ─────────────────────────────────────────────────
+      - name: Android Native / KMP build
         if: env.PROJECT_TYPE == 'android-native'
         run: |
-          cd ${{ env.PROJECT_DIR }}
+          cd "${{ env.PROJECT_DIR }}"
           chmod +x gradlew 2>/dev/null || true
+          # Accept semua license
+          yes | sdkmanager --licenses 2>/dev/null || true
           if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
-            ./gradlew assembleRelease --no-daemon
+            ./gradlew assembleRelease --no-daemon --stacktrace
           else
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew assembleDebug --no-daemon --stacktrace
           fi
 
-      # ─── COLLECT APK ───────────────────────────────────────────────────────────
-      - name: Kumpulkan APK hasil build
+      # ── COLLECT & UPLOAD ─────────────────────────────────────────────────────
+      - name: Kumpulkan APK
         run: |
           mkdir -p /tmp/apk-output
-          # Flutter
-          find project -path "*/flutter-apk/*.apk" -exec cp {} /tmp/apk-output/ \;
-          # React Native / Android Native
-          find project -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \;
-          
-          echo "📦 APK yang dihasilkan:"
-          ls -lh /tmp/apk-output/
-          
-          if [ -z "$(ls /tmp/apk-output/)" ]; then
-            echo "❌ Tidak ada APK yang dihasilkan!"
-            exit 1
-          fi
+          find project -path "*/flutter-apk/*.apk" -exec cp {} /tmp/apk-output/ \; 2>/dev/null
+          find project -path "*/outputs/apk/**/*.apk" -exec cp {} /tmp/apk-output/ \; 2>/dev/null
+          find project -name "*.apk" -not -path "*/intermediates/*" -exec cp {} /tmp/apk-output/ \; 2>/dev/null
 
-      - name: Upload APK sebagai Artifact
+          echo "📦 APK output:"
+          ls -lh /tmp/apk-output/
+          [ -z "$(ls /tmp/apk-output/ 2>/dev/null)" ] && { echo "❌ Tidak ada APK!"; exit 1; }
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-apk
